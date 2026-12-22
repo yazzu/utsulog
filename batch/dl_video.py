@@ -1,12 +1,34 @@
 from video_policy import is_completed_live
 import os
 import json
+import time
 import yt_dlp
 from urllib.parse import urlparse, parse_qs
 from video_filename import build_video_filename
 
 # 動画情報が保存されているNDJSONファイルのパス
 VIDEOS_NDJSON_PATH = os.getenv('VIDEOS_NDJSON')
+
+# 一時的な403やネットワークエラーに対するリトライ設定
+DOWNLOAD_MAX_ATTEMPTS = 3
+DOWNLOAD_RETRY_DELAYS = (5, 15)
+
+
+def _wait(seconds):
+    time.sleep(seconds)
+
+
+def build_ydl_opts(save_path):
+    """Build yt-dlp options with supported JS runtime and retry settings."""
+    return {
+        'format': 'bestvideo[height<=360]+bestaudio/best[height<=360]',
+        'outtmpl': save_path,
+        'merge_output_format': 'mp4',
+        'js_runtimes': {'deno': {}},
+        'retries': 5,
+        'fragment_retries': 5,
+        'extractor_retries': 3,
+    }
 
 
 def find_downloaded_video(save_dir, video_id):
@@ -22,7 +44,7 @@ def find_downloaded_video(save_dir, video_id):
     return None
 
 
-def download_video(video_info, save_dir):
+def download_video(video_info, save_dir, max_attempts=DOWNLOAD_MAX_ATTEMPTS, retry_delays=DOWNLOAD_RETRY_DELAYS):
     """
     指定された動画情報を元に、yt-dlpを使用して動画をダウンロードする。
     """
@@ -31,47 +53,51 @@ def download_video(video_info, save_dir):
     if video_info.get("membersOnly") is True:
         print(f"Skipping members-only video: {video_info.get('title')}")
         return
-    try:
-        video_url = video_info.get("video_url")
-        actual_start_time = video_info.get("actualStartTime")
-        video_id = video_info.get("videoId")
-        if not video_id and video_url:
-            parsed_url = urlparse(video_url)
-            query_params = parse_qs(parsed_url.query)
-            video_id = query_params.get('v', [None])[0]
-        title = video_info.get("title")
 
-        if not all([video_url, actual_start_time, video_id, title]):
-            print(f"Skipping due to missing data: {video_info}")
+    video_url = video_info.get("video_url")
+    actual_start_time = video_info.get("actualStartTime")
+    video_id = video_info.get("videoId")
+    if not video_id and video_url:
+        parsed_url = urlparse(video_url)
+        query_params = parse_qs(parsed_url.query)
+        video_id = query_params.get('v', [None])[0]
+    title = video_info.get("title")
+
+    if not all([video_url, actual_start_time, video_id, title]):
+        print(f"Skipping due to missing data: {video_info}")
+        return
+
+    # yt-dlpが一時サフィックスを追加できる長さでパスを構築
+    file_name = build_video_filename(actual_start_time, video_id, title)
+    save_path = os.path.join(save_dir, file_name)
+
+    # タイトルの短縮ルールが変わっても、同じ動画IDの完成済みファイルはスキップ
+    existing_path = find_downloaded_video(save_dir, video_id)
+    if existing_path:
+        print(f"File already exists, skipping: {os.path.basename(existing_path)}")
+        return
+
+    print(f"Downloading: {title}")
+    ydl_opts = build_ydl_opts(save_path)
+
+    attempts = max(1, max_attempts)
+    for attempt in range(1, attempts + 1):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([video_url])
+            print(f"Finished downloading: {file_name}")
             return
-
-        # yt-dlpが一時サフィックスを追加できる長さでパスを構築
-        file_name = build_video_filename(actual_start_time, video_id, title)
-        save_path = os.path.join(save_dir, file_name)
-
-        # タイトルの短縮ルールが変わっても、同じ動画IDの完成済みファイルはスキップ
-        existing_path = find_downloaded_video(save_dir, video_id)
-        if existing_path:
-            print(f"File already exists, skipping: {os.path.basename(existing_path)}")
-            return
-
-        print(f"Downloading: {title}")
-
-        # yt-dlpのオプション設定
-        ydl_opts = {
-            'format': 'bestvideo[height<=360]+bestaudio/best[height<=360]',
-            'outtmpl': save_path,
-            'merge_output_format': 'mp4',
-            'extractor_args': {'youtube': {'js_runtimes': ['nodejs']}},
-        }
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([video_url])
-        
-        print(f"Finished downloading: {file_name}")
-
-    except Exception as e:
-        print(f"An error occurred while downloading {video_info.get('title')}: {e}")
+        except Exception as e:
+            if attempt < attempts:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0
+                print(
+                    f"Attempt {attempt}/{attempts} failed for {title}: {e}. "
+                    f"Retrying in {delay}s..."
+                )
+                if delay > 0:
+                    _wait(delay)
+            else:
+                print(f"An error occurred while downloading {title}: {e}")
 
 def main():
     """

@@ -266,6 +266,94 @@ def test_download_skips_existing_video_id_with_different_title(tmp_path, monkeyp
     downloader.assert_not_called()
 
 
+def test_download_opts_use_top_level_deno_js_runtime(tmp_path):
+    from dl_video import build_ydl_opts
+    opts = build_ydl_opts(str(tmp_path / 'video.mp4'))
+    assert opts['js_runtimes'] == {'deno': {}}
+    assert 'extractor_args' not in opts
+    assert opts['retries'] >= 3
+    assert opts['fragment_retries'] >= 3
+    assert opts['extractor_retries'] >= 2
+
+
+def test_download_retries_and_succeeds_after_transient_error(tmp_path, monkeypatch, capsys):
+    from dl_video import download_video
+    created_opts = []
+    waits = []
+    attempts = {'count': 0}
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            created_opts.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def download(self, urls):
+            attempts['count'] += 1
+            if attempts['count'] < 2:
+                raise RuntimeError('HTTP Error 403: Forbidden')
+
+    monkeypatch.setattr('dl_video.yt_dlp.YoutubeDL', FakeYoutubeDL)
+    monkeypatch.setattr('dl_video._wait', waits.append)
+
+    download_video({
+        'isLive': True,
+        'actualStartTime': '20261221210029',
+        'actualEndTime': '20261222000427',
+        'videoId': 'ZvrDK0ERrs4',
+        'video_url': 'https://www.youtube.com/watch?v=ZvrDK0ERrs4',
+        'title': 'test stream',
+    }, str(tmp_path), max_attempts=3, retry_delays=(5, 15))
+
+    assert attempts['count'] == 2
+    assert len(created_opts) == 2
+    assert created_opts[0]['js_runtimes'] == {'deno': {}}
+    assert waits == [5]
+    out = capsys.readouterr().out
+    assert 'Attempt 1/3 failed' in out
+    assert 'Finished downloading:' in out
+
+
+def test_download_logs_error_after_exhausting_retries(tmp_path, monkeypatch, capsys):
+    from dl_video import download_video
+    waits = []
+
+    class FailingYoutubeDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def download(self, urls):
+            raise RuntimeError('HTTP Error 403: Forbidden')
+
+    monkeypatch.setattr('dl_video.yt_dlp.YoutubeDL', FailingYoutubeDL)
+    monkeypatch.setattr('dl_video._wait', waits.append)
+
+    download_video({
+        'isLive': True,
+        'actualStartTime': '20261221210029',
+        'actualEndTime': '20261222000427',
+        'videoId': 'ZvrDK0ERrs4',
+        'video_url': 'https://www.youtube.com/watch?v=ZvrDK0ERrs4',
+        'title': 'test stream',
+    }, str(tmp_path), max_attempts=3, retry_delays=(5, 15))
+
+    assert waits == [5, 15]
+    out = capsys.readouterr().out
+    assert 'Attempt 1/3 failed' in out
+    assert 'Attempt 2/3 failed' in out
+    assert 'An error occurred while downloading test stream: HTTP Error 403: Forbidden' in out
+
+
 def test_video_filename_leaves_room_for_downloader_suffixes():
     filename = build_video_filename(
         '20260914205957', '_wEeQejGDy8',
