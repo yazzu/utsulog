@@ -12,6 +12,12 @@ class MembershipUnavailable(RuntimeError):
     """Stop this run without publishing an incomplete collection."""
 
 
+NON_FAILURE_EVIDENCE = frozenset({
+    'watch_player_offline',
+    'watch_player_unavailable',
+})
+
+
 _next_request = 0.0
 
 
@@ -59,6 +65,18 @@ def classify_player(player, video_id):
         return False, 'watch_player_anonymous_playable'
     if status.get('status') == 'LIVE_STREAM_OFFLINE':
         return None, 'watch_player_offline'
+    if status.get('status') == 'LOGIN_REQUIRED' and 'not a bot' in message:
+        return None, 'watch_player_bot_check'
+    if status.get('status') in ('UNPLAYABLE', 'ERROR') and any(
+        marker in message for marker in (
+            'this live stream recording is not available',
+            'this video is unavailable',
+            'video unavailable',
+            'this video is private',
+            'this video has been removed',
+        )
+    ):
+        return None, 'watch_player_unavailable'
     return None, 'watch_player_unknown'
 
 

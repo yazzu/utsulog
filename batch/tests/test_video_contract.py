@@ -370,3 +370,114 @@ def test_failed_api_details_do_not_overwrite_existing_metadata():
            'videoDetailsStatus': 'unavailable', 'membersOnly': True}
     assert 'title' not in payload_doc(row)
     assert payload_doc(row)['membersOnly'] is True
+
+
+def test_collect_skips_unchanged_confirmed_videos_and_checks_new_unknown_and_upload_changes():
+    previous = {
+        'public_cached': {
+            'title': 'old public',
+            'membersOnly': False,
+            'membersOnlyEvidence': 'watch_player_anonymous_playable',
+            'membersOnlyCheckedAt': '2026-12-20T00:00:00+00:00',
+            'thumbnail_created': True,
+        },
+        'member_cached': {
+            'title': 'old member',
+            'membersOnly': True,
+            'membersOnlyEvidence': 'watch_player_members_only',
+            'membersOnlyCheckedAt': '2026-12-20T00:00:00+00:00',
+        },
+        'unknown_prev': {
+            'title': 'unknown',
+            'membersOnly': None,
+            'membersOnlyEvidence': 'watch_player_unknown',
+            'membersOnlyCheckedAt': '2026-12-20T00:00:00+00:00',
+        },
+        'public_dropped': {
+            'title': 'became members-only',
+            'membersOnly': False,
+            'membersOnlyEvidence': 'watch_player_anonymous_playable',
+            'membersOnlyCheckedAt': '2026-12-20T00:00:00+00:00',
+        },
+        'member_published': {
+            'title': 'became public',
+            'membersOnly': True,
+            'membersOnlyEvidence': 'watch_player_members_only',
+            'membersOnlyCheckedAt': '2026-12-20T00:00:00+00:00',
+        },
+        'unfinished_live': {
+            'title': 'still live',
+            'membersOnly': False,
+            'membersOnlyEvidence': 'watch_player_anonymous_playable',
+            'membersOnlyCheckedAt': '2026-12-20T00:00:00+00:00',
+        },
+    }
+    api = youtube([
+        item('new_video'),
+        item('public_cached'),
+        item('member_cached'),
+        item('unknown_prev'),
+        item('public_dropped'),
+        item('member_published'),
+        item('unfinished_live', {'actualStartTime': '2026-12-26T00:00:00Z'}),
+    ])
+    upload_ids = {'new_video', 'public_cached', 'unknown_prev', 'member_published', 'unfinished_live'}
+    checked = []
+
+    def fake_membership(vid):
+        checked.append(vid)
+        if vid == 'public_dropped':
+            return True, 'watch_player_members_only'
+        return False, 'watch_player_anonymous_playable'
+
+    rows = {
+        row['video_url'].split('=')[-1]: row
+        for row in collect(
+            api,
+            ['new_video', 'public_cached', 'member_cached', 'unknown_prev',
+             'public_dropped', 'member_published', 'unfinished_live'],
+            previous,
+            membership=fake_membership,
+            upload_ids=upload_ids,
+        )
+    }
+
+    assert checked == ['new_video', 'unknown_prev', 'public_dropped', 'member_published', 'unfinished_live']
+    assert rows['public_cached']['membersOnly'] is False
+    assert rows['public_cached']['membersOnlyEvidence'] == 'watch_player_anonymous_playable'
+    assert rows['public_cached']['membersOnlyCheckedAt'] == '2026-12-20T00:00:00+00:00'
+    assert 'thumbnail_created' not in rows['public_cached']
+    assert rows['member_cached']['membersOnly'] is True
+    assert rows['member_cached']['membersOnlyEvidence'] == 'watch_player_members_only'
+    assert rows['member_cached']['membersOnlyCheckedAt'] == '2026-12-20T00:00:00+00:00'
+    assert rows['public_dropped']['membersOnly'] is True
+    assert rows['member_published']['membersOnly'] is False
+
+
+def test_classify_player_distinguishes_bot_check_and_unavailable():
+    bot_player = {
+        'videoDetails': {},
+        'playabilityStatus': {
+            'status': 'LOGIN_REQUIRED',
+            'reason': 'Sign in to confirm you\u2019re not a bot',
+        },
+    }
+    assert classify_player(bot_player, 'v') == (None, 'watch_player_bot_check')
+
+    unavail_live = {
+        'videoDetails': {'videoId': 'v'},
+        'playabilityStatus': {
+            'status': 'UNPLAYABLE',
+            'reason': 'This live stream recording is not available.',
+        },
+    }
+    assert classify_player(unavail_live, 'v') == (None, 'watch_player_unavailable')
+
+    unavail_error = {
+        'videoDetails': {'videoId': 'v'},
+        'playabilityStatus': {
+            'status': 'ERROR',
+            'reason': 'This video is unavailable',
+        },
+    }
+    assert classify_player(unavail_error, 'v') == (None, 'watch_player_unavailable')

@@ -25,10 +25,10 @@
 - `true`: 対象プレイヤーが `UNPLAYABLE` / `LOGIN_REQUIRED` で、reasonまたはerrorScreenのreason/subreasonにチャンネル会員限定を明示する英語メッセージがある。対応する文言は `batch/video_membership.py` の固定条件を参照。タイトルや説明文、関連動画は判定に使わない。
 - `false`: 対象IDに一致する `videoDetails.videoId` と、匿名での `playabilityStatus.status=OK` を確認できた場合。
 - 未判定: NDJSONは `membersOnly: null`。通信失敗・同意画面・年齢/地域制限・削除/非公開・未知のページ形式は `false` にしない。Elasticsearch投入時にnullフラグを取り除くため、既存の確定値を保持する。新規動画ではフィールド欠落となる。`isLive` の欠落/nullも同様に既存値を維持する。
-- `membersOnlyEvidence` と `membersOnlyCheckedAt` は**最新の判定試行**の根拠コードとUTC時刻。未判定なら根拠コードが `watch_player_unknown` / `watch_player_missing` / `watch_fetch_or_parse_failed` 等になる。保持された過去の確定値の確認時刻ではない。
+- `membersOnlyEvidence` と `membersOnlyCheckedAt` は**最新の判定試行**の根拠コードとUTC時刻。未判定なら根拠コードが `watch_player_unavailable` / `watch_player_bot_check` / `watch_player_unknown` / `watch_player_missing` 等になる。前回確定値を引き継いだ場合は前回の根拠コードと確認時刻を保持する。
 - `videoDetailsStatus=unavailable`: APIが成功しても対象IDが返らなかった状態。フラグを推測せず、既存タイトル・時刻・種別を投入時に上書きしない。NDJSONにはコメント処理用として従来のタイトル等を残す。
 
-動画ページは非公式の補完元であり形式・文言が変わりうる。未知の応答は未判定に倒す。再収集は既知フラグも毎回確認するので、会員限定→一般公開と逆方向の変更を反映できる。Data APIに終了時刻がないライブも収集・投入し、終了済みライブへの絞り込みはAPIや各利用側で行う。動画ページから終了時刻を確認できた場合だけ、その値を補完する。ページ取得は動画ごとに1回、タイムアウト20秒のため、従来より収集時間とリクエスト数が増える。
+動画ページは非公式の補完元であり形式・文言が変わりうる。未知の応答は未判定に倒す。通常収集では YouTube の bot 判定を避けるため、匿名動画ページへのアクセスを **新規動画・未判定（`membersOnly: null`）・終了時刻未確定のライブ・`uploads` 再生リストからの増減（公開↔メン限等の変化点）** に絞り、変化のない確定済み動画は前回の `membersOnly` / `membersOnlyEvidence` / `membersOnlyCheckedAt` を引き継ぐ（全件再確認が必要な場合のみ `--recheck-all-membership` を指定する）。Data APIに終了時刻がないライブも収集・投入し、終了済みライブへの絞り込みはAPIや各利用側で行う。動画ページから終了時刻を確認できた場合だけ、その値を補完する。
 
 ## 再収集・バックフィル
 

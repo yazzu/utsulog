@@ -81,7 +81,8 @@ def load_index_videos():
     response = requests.post(f'{ELASTICSEARCH_URL}/{INDEX_NAME}/_search',
                              params={'scroll': '2m'},
                              json={'size': 500, 'sort': ['_doc'], 'query': {'match_all': {}},
-                                   '_source': ['title', 'video_url', 'thumbnail_url', 'publishedAt', 'isShort']},
+                                   '_source': ['title', 'video_url', 'thumbnail_url', 'publishedAt', 'isShort',
+                                               'membersOnly', 'membersOnlyEvidence', 'membersOnlyCheckedAt']},
                              **kwargs)
     response.raise_for_status()
     page = response.json()

@@ -68,3 +68,16 @@ def test_offline_lives_do_not_trip_failure_threshold(monkeypatch):
     rows = collect(None, [str(i) for i in range(30)], {}, membership=lambda _: (None, 'watch_player_offline'))
     assert len(rows) == 30
     assert all(r['membersOnly'] is None for r in rows)
+
+
+def test_unavailable_videos_do_not_trip_failure_threshold(monkeypatch):
+    monkeypatch.setattr('get_videos.get_video_details', lambda *args: [])
+    rows = collect(None, [str(i) for i in range(10)], {}, membership=lambda _: (None, 'watch_player_unavailable'))
+    assert len(rows) == 10
+    assert all(r['membersOnly'] is None for r in rows)
+
+
+def test_bot_check_trips_consecutive_failure_threshold(monkeypatch):
+    monkeypatch.setattr('get_videos.get_video_details', lambda *args: [])
+    with pytest.raises(membership.MembershipUnavailable):
+        collect(None, [str(i) for i in range(6)], {}, membership=lambda _: (None, 'watch_player_bot_check'))
