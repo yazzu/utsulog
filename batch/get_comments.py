@@ -24,6 +24,7 @@ from comment_sync import (
     atomic_write_json,
     atomic_write_text,
     load_sync_state,
+    plan_videos_to_sync,
     select_videos_to_sync,
 )
 
@@ -167,6 +168,40 @@ def build_comment_record(
     return record
 
 
+def fetch_video_comment_counts(youtube, video_ids: list[str]) -> dict[str, int | None]:
+    """
+    videos.list(part="statistics") を50件単位で呼び出し、各動画の commentCount を取得する。
+
+    Returns:
+        dict[video_id, int | None]
+        - APIレスポンスに含まれ、statistics.commentCount がある動画: int
+        - APIレスポンスに含まれたが statistics.commentCount が省略（コメント無効等）: None
+        - APIレスポンスに含まれない動画（削除・非公開）: 辞書に含めない
+    """
+    counts: dict[str, int | None] = {}
+    unique_ids = list(dict.fromkeys(video_ids))
+    for i in range(0, len(unique_ids), 50):
+        chunk = unique_ids[i:i + 50]
+        request = youtube.videos().list(
+            part='statistics',
+            id=','.join(chunk),
+        )
+        response = request.execute()
+        for item in response.get('items', []):
+            vid = item.get('id')
+            if not vid:
+                continue
+            raw_count = item.get('statistics', {}).get('commentCount')
+            if raw_count is None:
+                counts[vid] = None
+            else:
+                try:
+                    counts[vid] = int(raw_count)
+                except (ValueError, TypeError):
+                    counts[vid] = None
+    return counts
+
+
 def fetch_additional_replies(youtube, parent_id: str) -> list[dict]:
     """
     comments.list を使い、指定した親コメントIDに対する返信を全件取得する
@@ -267,6 +302,8 @@ def write_sync_output(
     records: list[dict],
     synced_at: str,
     reason: str | None = None,
+    api_comment_count: int | None = None,
+    has_api_comment_count: bool = False,
 ) -> None:
     """動画単位のNDJSON(ある場合)と *_sync.json を原子的に出力する。"""
     ndjson_name = f"{video_id}{COMMENTS_NDJSON_SUFFIX}"
@@ -289,6 +326,8 @@ def write_sync_output(
         'commentCount': len(records),
         'ndjsonFile': meta_ndjson,
     }
+    if has_api_comment_count:
+        meta['apiCommentCount'] = api_comment_count
     atomic_write_json(meta_path, meta)
 
 
@@ -333,14 +372,45 @@ def main():
     all_videos = load_videos(videos_ndjson_path)
     now = datetime.now(timezone.utc)
 
+    # videos.list(part="statistics") でコメント数を一括取得（50動画/1ユニット）し、
+    # 過去動画でも新規コメント・削除があれば即座に同期対象にする。
+    stat_target_ids = args.video_id if args.video_id else [v['video_id'] for v in all_videos]
+    comment_counts: dict[str, int | None] | None = None
+    if stat_target_ids:
+        try:
+            comment_counts = fetch_video_comment_counts(youtube, stat_target_ids)
+            print(
+                f"videos.list(statistics) 取得完了: 照会 {len(stat_target_ids)} 件 / 応答 {len(comment_counts)} 件"
+            )
+        except HttpError as e:
+            print(
+                f"  [WARN] videos.list(statistics) エラー - status={e.resp.status} reason={e.reason}",
+                file=sys.stderr,
+            )
+            if is_quota_exceeded_error(e):
+                print(
+                    "  [WARN] クォータ上限に達したため、コメント取得を中断します。",
+                    file=sys.stderr,
+                )
+                return
+        except Exception as e:
+            print(
+                f"  [WARN] videos.list(statistics) 予期しないエラー ({type(e).__name__}: {e})。"
+                "差分検知なしでローテーション継続します。",
+                file=sys.stderr,
+            )
+
     if args.video_id:
         requested = set(args.video_id)
         target_videos = [v for v in all_videos if v['video_id'] in requested]
+        print(
+            f"動画リストを読み込みました: 全 {len(all_videos)} 件中、指定対象 {len(target_videos)} 件"
+        )
     else:
         recent_days = _get_int_env('COMMENTS_RECENT_DAYS', DEFAULT_RECENT_DAYS)
         refresh_days = _get_int_env('COMMENTS_REFRESH_DAYS', DEFAULT_REFRESH_DAYS)
         max_stale_per_run = _get_int_env('COMMENTS_MAX_STALE_PER_RUN', None)
-        target_videos = select_videos_to_sync(
+        plan = plan_videos_to_sync(
             all_videos,
             sync_state,
             now,
@@ -348,11 +418,16 @@ def main():
             refresh_days=refresh_days,
             max_stale_per_run=max_stale_per_run,
             force_all=args.force_all,
+            comment_counts=comment_counts,
         )
-
-    print(
-        f"動画リストを読み込みました: 全 {len(all_videos)} 件中、今回の同期対象 {len(target_videos)} 件"
-    )
+        target_videos = plan['selected']
+        if args.force_all:
+            print(f"動画リストを読み込みました: 全 {len(all_videos)} 件を強制同期 (--all)")
+        else:
+            print(
+                f"動画リストを読み込みました: 全 {len(all_videos)} 件中、今回の同期対象 {len(target_videos)} 件 "
+                f"(直近: {len(plan['recent'])}, 件数変化: {len(plan['changed'])}, ローテーション: {len(plan['stale'])})"
+            )
     print("-" * 60)
 
     total_count = 0
@@ -390,7 +465,18 @@ def main():
             error_count += 1
             continue
 
-        write_sync_output(output_dir, video_id, status, records, synced_at, reason=reason)
+        has_api_count = comment_counts is not None
+        api_count = comment_counts.get(video_id) if comment_counts is not None else None
+        write_sync_output(
+            output_dir,
+            video_id,
+            status,
+            records,
+            synced_at,
+            reason=reason,
+            api_comment_count=api_count,
+            has_api_comment_count=has_api_count,
+        )
         if status == 'ok':
             print(f"  [OK] {video_id}: {len(records)} 件のコメントを保存しました")
             success_count += 1

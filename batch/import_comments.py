@@ -389,6 +389,8 @@ def discover_sync_tasks(comments_dir: str) -> list[dict]:
             'synced_at': meta.get('syncedAt') or datetime.now(timezone.utc).isoformat(),
             'meta_path': meta_path,
             'ndjson_path': ndjson_path,
+            'has_api_comment_count': 'apiCommentCount' in meta,
+            'api_comment_count': meta.get('apiCommentCount'),
         })
 
     # 後方互換: *_sync.json なしで単独配置された *_comments.ndjson
@@ -436,10 +438,16 @@ def process_sync_task(
                 es_url=es_url,
             )
             with state_lock:
-                sync_state[video_id] = {
+                prev_entry = sync_state.get(video_id)
+                new_entry = {
                     'last_synced_at': task['synced_at'],
                     'status': status,
                 }
+                if task.get('has_api_comment_count'):
+                    new_entry['api_comment_count'] = task['api_comment_count']
+                elif isinstance(prev_entry, dict) and 'api_comment_count' in prev_entry:
+                    new_entry['api_comment_count'] = prev_entry['api_comment_count']
+                sync_state[video_id] = new_entry
         else:
             # video_id が特定できないレガシーファイルのみ単純upsert
             payload = generate_bulk_payload(ndjson_path, index_name)
