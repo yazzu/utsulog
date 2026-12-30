@@ -4,6 +4,7 @@ import VideoFilter from './components/VideoFilter';
 import InquiryModal from './components/InquiryModal';
 import CautionModal from './components/CautionModal';
 import HelpModal from './components/HelpModal';
+import AuthorAvatar from './components/AuthorAvatar';
 import { combineDateTime } from './lib/datetimeRange';
 
 // APIのベースURLを環境変数から取得
@@ -656,13 +657,10 @@ function App() {
                       <div className={`relative p-5 shadow-md border border-slate-200 hover:shadow-lg hover:border-blue-300 transition-all duration-200 ease-in-out ${isChat ? 'bg-white/95' : 'bg-blue-50/95'}`}>
                         <div className="flex items-center justify-between mb-3">
                           <div className="flex items-center space-x-3">
-                            <img
-                              src={`${result.authorIconUrl}`}
-                              onError={(e) => {
-                                e.currentTarget.src = `https://placehold.co/40x40/cbd5e1/475569?text=${result.author.charAt(0)}`;
-                              }}
-                              alt={`${result.author} Avatar`}
-                              className="w-10 h-10 rounded-full"
+                            <AuthorAvatar
+                              author={result.author}
+                              authorChannelId={result.authorChannelId}
+                              authorIconUrl={result.authorIconUrl}
                             />
                             <div>
                               <p className="font-semibold text-slate-800">{result.author}</p>
