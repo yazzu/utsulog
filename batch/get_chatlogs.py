@@ -67,7 +67,6 @@ def main():
                         has_content = True
                         chat_data = {
                             "videoId": video_id,
-                            "videoTitle": title,
                             "datetime": c.datetime,
                             "elapsedTime": c.elapsedTime,
                             "timestamp": c.timestamp,

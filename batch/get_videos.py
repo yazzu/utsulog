@@ -119,18 +119,30 @@ def format_time(value):
 def load_previous(path):
     if not os.path.exists(path):
         return {}
+    previous = {}
     with open(path, encoding='utf-8') as source:
-        return {parse_qs(urlparse(row['video_url']).query)['v'][0]: row
-                for line in source if line.strip() for row in [json.loads(line)]}
+        for line in source:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            # unavailable として削除指示済みの行は次回へ引き継がない
+            # （ESに未削除で残っている場合のみ --include-index 経由で再検出される）
+            if row.get('videoDetailsStatus') == 'unavailable':
+                continue
+            video_id = parse_qs(urlparse(row['video_url']).query)['v'][0]
+            previous[video_id] = row
+    return previous
 
 
 def collect(youtube, video_ids, previous, membership=None, shorts_ids=None):
-    # API errors abort before replacing the previous file. Missing items preserve metadata.
+    # API errors abort before replacing the previous file.
+    # Unavailable (deleted/private) videos drop API-sourced metadata for 30-day policy compliance.
     details = get_video_details(youtube, video_ids)
     fresh = {parse_qs(urlparse(row['video_url']).query)['v'][0]: row for row in details}
     rows = []
     evidence_counts = Counter()
     consecutive_failures = failures = 0
+    fetched_at = datetime.now(timezone.utc).isoformat()
     for video_id in dict.fromkeys(video_ids):
         if shorts_ids is not None and video_id in shorts_ids:
             continue
@@ -145,10 +157,17 @@ def collect(youtube, video_ids, previous, membership=None, shorts_ids=None):
                 if player_end:
                     fresh_row['actualEndTime'] = format_time(player_end)
                 access = verdict, evidence
-        # Never re-import stale processing statuses or stale confirmed flags from disk.
-        row = {key: value for key, value in previous.get(video_id, {}).items()
-               if key in ('title', 'video_url', 'thumbnail_url', 'publishedAt')}
-        row.update(fresh_row or {})
+        if fresh_row is not None:
+            row = dict(fresh_row)
+            row['fetchedAt'] = fetched_at
+            row['videoDetailsStatus'] = 'ok'
+        else:
+            # YouTube API から取得できなくなった(削除・非公開)動画は API 由来メタデータを保持せず
+            # import_videos.py 側で ES から削除させる。
+            row = {
+                'video_url': f'https://www.youtube.com/watch?v={video_id}',
+                'videoDetailsStatus': 'unavailable',
+            }
         row.setdefault('video_url', f'https://www.youtube.com/watch?v={video_id}')
         verdict, evidence = access or (membership or get_membership)(video_id)
         evidence_counts[evidence] += 1
@@ -163,7 +182,6 @@ def collect(youtube, video_ids, previous, membership=None, shorts_ids=None):
         row['membersOnly'] = verdict
         row['membersOnlyEvidence'] = evidence
         row['membersOnlyCheckedAt'] = datetime.now(timezone.utc).isoformat()
-        row['videoDetailsStatus'] = 'ok' if video_id in fresh else 'unavailable'
         rows.append(row)
     print(f'Membership summary: checked={len(rows)} failures={failures} evidence={dict(evidence_counts)}', flush=True)
     return rows

@@ -85,6 +85,34 @@ def calculate_author_icon_url(author_channel_id: Optional[str]) -> str:
         return ""
     return f"{AUTHOR_ICON_BASE_URL}/{author_channel_id}.webp"
 
+
+def fetch_video_titles(es_client: Any, video_ids: List[Optional[str]]) -> Dict[str, str]:
+    """
+    videosインデックスから指定videoId群の最新タイトルを_mgetで一括取得する。
+    チャットログに動画タイトルを非正規化保存せず、30日以内に更新・削除される
+    videosインデックスを単一の参照元とするため。
+    """
+    unique_ids = list(dict.fromkeys(vid for vid in video_ids if vid))
+    if not unique_ids or es_client is None or not VIDEOS_INDEX_NAME:
+        return {}
+    try:
+        response = es_client.mget(
+            index=VIDEOS_INDEX_NAME,
+            ids=unique_ids,
+            _source=["title"],
+        )
+    except Exception as e:
+        print(f"動画タイトルの取得中にエラーが発生しました: {e}")
+        return {}
+
+    titles: Dict[str, str] = {}
+    for doc in response.get("docs", []):
+        if doc.get("found"):
+            title = doc.get("_source", {}).get("title")
+            if title:
+                titles[doc["_id"]] = title
+    return titles
+
 def build_datetime_range_filters(date_from: Optional[str], date_to: Optional[str]) -> List[Dict[str, Any]]:
     """
     date_from/date_toは常に完全なISO日時文字列(例 "2026-07-10T22:00:00")として渡される前提。
@@ -333,17 +361,22 @@ def search_chat_logs(
         
         # 総ヒット件数を取得
         total_hits = response["hits"]["total"]["value"]
+        hits = response["hits"]["hits"]
+        video_titles = fetch_video_titles(
+            es, [hit["_source"].get("videoId") for hit in hits]
+        )
         
         # フロントエンド向けの形式にレスポンスを整形
         results = []
-        for hit in response["hits"]["hits"]:
+        for hit in hits:
             source = hit["_source"]
-            thumbnail_url = calculate_thumbnail_url(source.get("videoId"), source.get("elapsedTime"))
+            hit_video_id = source.get("videoId")
+            thumbnail_url = calculate_thumbnail_url(hit_video_id, source.get("elapsedTime"))
             author_icon_url = calculate_author_icon_url(source.get("authorChannelId"))
             result = {
                 "id": hit["_id"],
-                "videoId": source.get("videoId"),
-                "videoTitle": source.get("videoTitle"),
+                "videoId": hit_video_id,
+                "videoTitle": video_titles.get(hit_video_id, "") if hit_video_id else "",
                 "datetime": source.get("datetime"),
                 "elapsedTime": source.get("elapsedTime"),
                 "timestampSec": source.get("timestamp"),

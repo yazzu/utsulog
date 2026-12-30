@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -6,7 +7,12 @@ import requests
 
 from get_videos import collect, get_video_details, load_previous, write_to_ndjson
 from get_comments import load_videos
-from import_videos import generate_bulk_payload_from_chunk, create_index_if_not_exists, load_index_videos
+from import_videos import (
+    create_index_if_not_exists,
+    generate_bulk_payload_from_chunk,
+    load_index_videos,
+    purge_expired_videos,
+)
 from video_membership import classify_player, get_membership, get_video_access
 from video_policy import is_completed_live
 from video_filename import build_video_filename, MAX_VIDEO_FILENAME_BYTES
@@ -126,13 +132,45 @@ def test_membership_updates_preserve_status_and_unknown_flags(verdict):
     assert row['membersOnly'] is verdict
 
 
-def test_missing_api_item_does_not_clear_live_or_times():
-    row = collect(youtube([]), ['v'], {'v': {'title': 'old', 'isLive': True}},
+def test_missing_api_item_drops_api_metadata_and_emits_delete(tmp_path):
+    row = collect(youtube([]), ['v'], {'v': {'title': 'old', 'thumbnail_url': 'https://img', 'isLive': True}},
                   membership=lambda _: (None, 'unavailable'))[0]
-    assert row['title'] == 'old'
     assert row['videoDetailsStatus'] == 'unavailable'
-    assert 'isLive' not in payload_doc(row)
+    assert 'title' not in row
+    assert 'thumbnail_url' not in row
+    assert 'publishedAt' not in row
+    assert 'fetchedAt' not in row
     assert 'actualStartTime' not in row
+
+    # ES 向け Bulk は delete アクションを 1 行だけ生成する
+    bulk_lines = generate_bulk_payload_from_chunk([json.dumps(row)], 'videos').splitlines()
+    assert len(bulk_lines) == 1
+    assert json.loads(bulk_lines[0]) == {'delete': {'_index': 'videos', '_id': 'v'}}
+
+    # 次回の load_previous は unavailable 行を引き継がない
+    ndjson_path = tmp_path / 'videos.ndjson'
+    write_to_ndjson([row], ndjson_path)
+    assert load_previous(ndjson_path) == {}
+
+
+def test_ok_video_sets_fetched_at_and_purge_expired_videos_queries_cutoff(monkeypatch):
+    row = collect(youtube([item('v')]), ['v'], {}, membership=lambda _: (False, 'test'))[0]
+    assert row['videoDetailsStatus'] == 'ok'
+    assert 'fetchedAt' in row
+    assert payload_doc(row)['fetchedAt'] == row['fetchedAt']
+
+    fake_resp = Mock()
+    fake_resp.json.return_value = {'deleted': 2}
+    fake_resp.raise_for_status.return_value = None
+    post = Mock(return_value=fake_resp)
+    monkeypatch.setattr('import_videos.requests.post', post)
+
+    now = datetime(2026, 12, 30, 0, 0, 0, tzinfo=timezone.utc)
+    deleted = purge_expired_videos('videos', 'http://es', ttl_days=29, now=now)
+    assert deleted == 2
+    assert post.call_args.kwargs['json'] == {
+        'query': {'range': {'fetchedAt': {'lt': '2026-12-01T00:00:00+00:00'}}}
+    }
 
 
 def test_api_failure_does_not_replace_file(tmp_path):
@@ -277,8 +315,8 @@ def test_video_filename_leaves_room_for_downloader_suffixes():
     filename.encode('utf-8')
 
 
-def test_failed_api_details_do_not_overwrite_existing_metadata():
+def test_unavailable_video_generates_delete_action_and_ignores_stale_metadata():
     row = {'video_url': 'https://www.youtube.com/watch?v=v', 'title': 'stale',
            'videoDetailsStatus': 'unavailable', 'membersOnly': True}
-    assert 'title' not in payload_doc(row)
-    assert payload_doc(row)['membersOnly'] is True
+    lines = generate_bulk_payload_from_chunk([json.dumps(row)], 'videos').splitlines()
+    assert [json.loads(line) for line in lines] == [{'delete': {'_index': 'videos', '_id': 'v'}}]
