@@ -1,4 +1,8 @@
-"""収集データを S3 にバックアップする（S3 側のファイルは削除しない）。"""
+"""収集データを S3 にバックアップする（S3 側のファイルは削除しない）。
+
+YouTube Data API 由来のコメントデータは 30日保存ルール準拠のためバックアップ対象から除外し、
+Elasticsearch 側で定期ローテーション・削除同期により管理する。
+"""
 
 import os
 from pathlib import Path
@@ -11,9 +15,9 @@ BUCKET = "utsulog-s3-bucket"
 
 def main():
     # ホストの utsulog-data は Docker Compose で /app 配下にマウントされる。
+    # comments は YouTube Data API 30日ルール準拠のため S3 へ長期保管しない。
     directories = {
         "chat_logs": Path(os.getenv("LOCAL_CHAT_LOGS_DIR", "/app/chat_logs")),
-        "comments": Path(os.getenv("LOCAL_COMMENTS_DIR", "/app/comments")),
         "videos": Path(os.getenv("VIDEOS_NDJSON", "/app/videos/videos.ndjson")).parent,
     }
     # マウント漏れを成功扱いにしないよう、アップロード前に全ディレクトリを確認する。

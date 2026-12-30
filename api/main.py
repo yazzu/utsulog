@@ -21,6 +21,7 @@ origins = [origin.strip() for origin in CORS_ORIGINS.split(',')]
 VIDEOS_INDEX_NAME = os.getenv("VIDEOS_INDEX_NAME")
 CHAT_LOGS_INDEX_NAME = os.getenv("CHAT_LOGS_INDEX_NAME")
 AUTHOR_ICON_BASE_URL = os.getenv("AUTHOR_ICON_BASE_URL") 
+OWNER_CHANNEL_ID = os.getenv("CHANNEL_ID", "UC64MV1Dfq3prs9CccXg09rQ")
 SEARCH_TOTAL_HITS = os.getenv("SEARCH_TOTAL_HITS")
 
 from mangum import Mangum
@@ -72,11 +73,15 @@ def calculate_thumbnail_url(video_id: str, elapsed_time: str) -> str:
     except (ValueError, IndexError):
         return ""
 
-def calculate_author_icon_url(author_channel_id: str) -> str:
+def calculate_author_icon_url(author_channel_id: Optional[str]) -> str:
     """
     authorChannelIdから投稿者アイコン画像のURLを生成する。
+    YouTube Data API 30日ルール対応のため、アイコン画像は配信者チャンネルのみ保持し、
+    視聴者には空文字を返してフロントエンド側でイニシャルアバターを表示させる。
     """
-    if not author_channel_id:
+    if not author_channel_id or not AUTHOR_ICON_BASE_URL:
+        return ""
+    if author_channel_id != OWNER_CHANNEL_ID:
         return ""
     return f"{AUTHOR_ICON_BASE_URL}/{author_channel_id}.webp"
 

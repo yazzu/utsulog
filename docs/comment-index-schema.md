@@ -28,7 +28,8 @@
   "timestamp": 1751829332000,
   "likeCount": 3,
   "isReply": false,
-  "parentId": null
+  "parentId": null,
+  "fetchedAt": "2025-07-07T06:20:00+00:00"
 }
 ```
 
@@ -49,6 +50,7 @@
 | `likeCount` | integer | コメントのいいね数(参考情報。スタンプ判定には使用しない)。 |
 | `isReply` | boolean | 返信コメントかどうか。 |
 | `parentId` | keyword or null | 返信の場合は親コメントのID。トップレベルコメントは`null`。 |
+| `fetchedAt` | date (ISO8601) | YouTube Data API からの最終取得日時(UTC)。30日保存ルール準拠の期限管理(TTL削除)に使用する。 |
 
 ## 意図的に含めないフィールド
 
