@@ -10,6 +10,7 @@ from googleapiclient.errors import HttpError
 from comment_sync import (
     COMMENTS_NDJSON_SUFFIX,
     SYNC_META_SUFFIX,
+    plan_videos_to_sync,
     select_videos_to_sync,
 )
 import get_comments
@@ -294,3 +295,135 @@ def test_cleanup_local_comment_artifacts_removes_processed_and_expired_errors(tm
     assert not old_proc.exists()
     assert not old_err.exists()
     assert new_err.exists()
+
+
+def test_plan_videos_to_sync_detects_comment_count_changes_for_old_videos():
+    now = datetime(2026, 12, 30, 0, 0, 0, tzinfo=timezone.utc)
+    recent_sync = (now - timedelta(days=2)).isoformat()
+    videos = [
+        {"video_id": "recent_1", "publishedAt": "20261225090000"},
+        {"video_id": "old_unchanged", "publishedAt": "20240101090000"},
+        {"video_id": "old_increased", "publishedAt": "20240102090000"},
+        {"video_id": "old_decreased", "publishedAt": "20240103090000"},
+        {"video_id": "old_disabled_now", "publishedAt": "20240104090000"},
+        {"video_id": "old_already_disabled", "publishedAt": "20240105090000"},
+        {"video_id": "old_deleted_now", "publishedAt": "20240106090000"},
+        {"video_id": "old_already_deleted", "publishedAt": "20240107090000"},
+        {"video_id": "old_legacy_no_count", "publishedAt": "20240108090000"},
+        {"video_id": "old_never_synced", "publishedAt": "20240109090000"},
+    ]
+    sync_state = {
+        "recent_1": {"last_synced_at": recent_sync, "status": "ok", "api_comment_count": 5},
+        "old_unchanged": {"last_synced_at": recent_sync, "status": "ok", "api_comment_count": 20},
+        "old_increased": {"last_synced_at": recent_sync, "status": "ok", "api_comment_count": 10},
+        "old_decreased": {"last_synced_at": recent_sync, "status": "ok", "api_comment_count": 5},
+        "old_disabled_now": {"last_synced_at": recent_sync, "status": "ok", "api_comment_count": 8},
+        "old_already_disabled": {"last_synced_at": recent_sync, "status": "purge", "api_comment_count": None},
+        "old_deleted_now": {"last_synced_at": recent_sync, "status": "ok", "api_comment_count": 3},
+        "old_already_deleted": {"last_synced_at": recent_sync, "status": "purge", "api_comment_count": None},
+        "old_legacy_no_count": {"last_synced_at": recent_sync, "status": "ok"},
+    }
+    comment_counts = {
+        "recent_1": 5,
+        "old_unchanged": 20,
+        "old_increased": 11,
+        "old_decreased": 4,
+        "old_disabled_now": None,
+        "old_already_disabled": None,
+        # old_deleted_now / old_already_deleted は videos.list から返らない
+        "old_legacy_no_count": 12,
+        "old_never_synced": 99,
+    }
+
+    plan = plan_videos_to_sync(
+        videos,
+        sync_state,
+        now,
+        recent_days=14,
+        refresh_days=20,
+        max_stale_per_run=5,
+        comment_counts=comment_counts,
+    )
+
+    assert [v["video_id"] for v in plan["recent"]] == ["recent_1"]
+    assert [v["video_id"] for v in plan["changed"]] == [
+        "old_increased",
+        "old_decreased",
+        "old_disabled_now",
+        "old_deleted_now",
+        "old_legacy_no_count",
+    ]
+    assert [v["video_id"] for v in plan["stale"]] == ["old_never_synced"]
+
+
+def test_fetch_video_comment_counts_batches_by_50_and_parses_values():
+    video_ids = [f"v{i}" for i in range(55)]
+    yt = Mock()
+    yt.videos.return_value.list.return_value.execute.side_effect = [
+        {
+            "items": [
+                {"id": "v0", "statistics": {"commentCount": "42"}},
+                {"id": "v1", "statistics": {"commentCount": "0"}},
+                {"id": "v2", "statistics": {}},  # comments disabled
+                # v3..v49 omitted (deleted/private)
+            ]
+        },
+        {
+            "items": [
+                {"id": "v54", "statistics": {"commentCount": "7"}},
+            ]
+        },
+    ]
+
+    counts = get_comments.fetch_video_comment_counts(yt, video_ids)
+
+    assert yt.videos.return_value.list.call_count == 2
+    first_call_kwargs = yt.videos.return_value.list.call_args_list[0].kwargs
+    second_call_kwargs = yt.videos.return_value.list.call_args_list[1].kwargs
+    assert first_call_kwargs["part"] == "statistics"
+    assert len(first_call_kwargs["id"].split(",")) == 50
+    assert len(second_call_kwargs["id"].split(",")) == 5
+    assert counts == {"v0": 42, "v1": 0, "v2": None, "v54": 7}
+    assert "v3" not in counts
+
+
+def test_process_sync_task_persists_api_comment_count_to_sync_state(tmp_path):
+    comments_dir = tmp_path / "comments"
+    error_dir = tmp_path / "comments_error"
+    comments_dir.mkdir()
+
+    get_comments.write_sync_output(
+        str(comments_dir),
+        "vid_ok",
+        "ok",
+        [{"id": "c1", "videoId": "vid_ok", "message": "hi"}],
+        "2026-12-30T00:00:00+00:00",
+        api_comment_count=42,
+        has_api_comment_count=True,
+    )
+    get_comments.write_sync_output(
+        str(comments_dir),
+        "vid_purge",
+        "purge",
+        [],
+        "2026-12-30T00:00:00+00:00",
+        reason="commentsDisabled",
+        api_comment_count=None,
+        has_api_comment_count=True,
+    )
+    tasks = import_comments.discover_sync_tasks(str(comments_dir))
+    sync_state = {}
+
+    with (
+        patch.object(import_comments, "execute_bulk", return_value=1),
+        patch.object(import_comments, "fetch_existing_comment_ids", return_value=set()),
+    ):
+        for task in tasks:
+            res = import_comments.process_sync_task(
+                task, "youtube-comments_v1", threading.Lock(), sync_state, error_dir=str(error_dir)
+            )
+            assert res.startswith("Success:")
+
+    assert sync_state["vid_ok"]["api_comment_count"] == 42
+    assert "api_comment_count" in sync_state["vid_purge"]
+    assert sync_state["vid_purge"]["api_comment_count"] is None
