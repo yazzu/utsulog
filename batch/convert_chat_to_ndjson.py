@@ -80,7 +80,7 @@ def convert_timestamp_to_datetime(timestamp_us: int) -> str:
         return ""
 
 
-def convert_raw_chat_to_ndjson(raw_message: dict, video_id: str, video_title: str) -> dict | None:
+def convert_raw_chat_to_ndjson(raw_message: dict, video_id: str, video_title: str = '') -> dict | None:
     """
     raw_chat_logs の1行を NDJSON 形式に変換する
     
@@ -130,11 +130,10 @@ def convert_raw_chat_to_ndjson(raw_message: dict, video_id: str, video_title: st
     # timestamp をマイクロ秒からミリ秒に変換
     timestamp_ms = round(timestamp / 1_000) if timestamp else 0
     
-    # 出力データを構築
+    # 出力データを構築（videoTitle は YouTube Data API 30日ルール準拠のため埋め込まず videos インデックスから動的解決する）
     output_data = {
         'id': message_id,
         'videoId': video_id,
-        'videoTitle': video_title,
         'type': 'chat',
         'message_type': message_type,
         'message': message,

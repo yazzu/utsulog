@@ -215,7 +215,6 @@ def main():
                 
                 record = {
                     "videoId": video_id,
-                    "videoTitle": video_title,
                     "datetime": datetime.fromtimestamp(abs_timestamp / 1000).strftime('%Y-%m-%d %H:%M:%S'), # This is readable string
                     "elapsedTime": format_elapsed_time(start_ms),
                     "timestamp": abs_timestamp,

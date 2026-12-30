@@ -664,7 +664,9 @@ function App() {
                             />
                             <div>
                               <p className="font-semibold text-slate-800">{result.author}</p>
-                              <p className="text-sm text-slate-500">動画: 「{result.videoTitle}」</p>
+                              {result.videoTitle && (
+                                <p className="text-sm text-slate-500">動画: 「{result.videoTitle}」</p>
+                              )}
                               <p className="text-sm text-slate-500">投稿日: {formatDate(result.timestampSec)}</p>
                             </div>
                           </div>
@@ -693,7 +695,9 @@ function App() {
                           <img src={result.thumbnailUrl} alt={`Video thumbnail at ${formatTimestamp(result.elapsedTime)}`} className="w-full h-auto" />
                         </a>
                         <div className="p-3">
-                          <p className="text-sm font-semibold mb-1">{result.videoTitle}</p>
+                          {result.videoTitle && (
+                            <p className="text-sm font-semibold mb-1">{result.videoTitle}</p>
+                          )}
                           <a href={`https://www.youtube.com/watch?v=${result.videoId}&t=${elapsedTimeSeconds(result.elapsedTime)}s`} target="_blank" rel="noopener noreferrer" className="text-xs text-blue-300 hover:text-blue-200 underline flex items-center space-x-1">
                             <svg className="w-3 h-3" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
                             <span>{formatTimestamp(result.elapsedTime)} から再生</span>

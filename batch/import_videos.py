@@ -1,6 +1,7 @@
 import os
 import requests
 import json
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
@@ -24,6 +25,8 @@ if not ELASTICSEARCH_URL:
 BULK_ENDPOINT = f"{ELASTICSEARCH_URL}/_bulk"
 MAX_WORKERS = 4  # 並列処理するスレッド数
 CHUNK_SIZE = 500 # 1回のリクエストで送信するドキュメント数
+DEFAULT_VIDEOS_TTL_DAYS = 29
+VIDEOS_TTL_DAYS = int(os.getenv("VIDEOS_TTL_DAYS", str(DEFAULT_VIDEOS_TTL_DAYS)))
 # --- 設定ここまで ---
 
 def _get_auth_headers():
@@ -57,6 +60,7 @@ def create_index_if_not_exists(index_name, es_url):
         'actualEndTime': {'type': 'keyword'},
         'membersOnlyEvidence': {'type': 'keyword'},
         'membersOnlyCheckedAt': {'type': 'date'},
+        'fetchedAt': {'type': 'date'},
         'videoDetailsStatus': {'type': 'keyword'},
     }
     response = requests.head(index_url, headers=headers, verify=ELASTICSEARCH_CA, timeout=30)
@@ -139,20 +143,22 @@ def generate_bulk_payload_from_chunk(chunk, index_name, shorts_ids=None):
             if (video_info.get('isShort') is True or
                     (shorts_ids is not None and video_id in shorts_ids)):
                 continue
+            if not video_id:
+                continue
             if video_info.get('videoDetailsStatus') == 'unavailable':
-                for field in ('title', 'thumbnail_url', 'publishedAt', 'actualStartTime', 'actualEndTime', 'isLive'):
-                    video_info.pop(field, None)
+                # YouTube Data API から取得不能になった動画は 30日ルール準拠のため ES から削除する
+                lines.append(json.dumps({"delete": {"_index": index_name, "_id": video_id}}))
+                continue
             for field in ('membersOnly', 'isLive', 'isShort'):
                 if video_info.get(field) is None:
                     video_info.pop(field, None)
                 elif type(video_info[field]) is not bool:
                     raise ValueError(f'{field} must be boolean or null')
-            if video_id:
-                # updateアクションとdoc_as_upsertを使用
-                action_meta = json.dumps({"update": {"_index": index_name, "_id": video_id}})
-                doc_payload = json.dumps({"doc": video_info, "doc_as_upsert": True})
-                lines.append(action_meta)
-                lines.append(doc_payload)
+            # updateアクションとdoc_as_upsertを使用
+            action_meta = json.dumps({"update": {"_index": index_name, "_id": video_id}})
+            doc_payload = json.dumps({"doc": video_info, "doc_as_upsert": True})
+            lines.append(action_meta)
+            lines.append(doc_payload)
         except json.JSONDecodeError:
             continue
 
@@ -180,27 +186,54 @@ def send_to_elasticsearch(payload, chunk_index):
         
         resp_json = response.json()
         if resp_json.get("errors"):
-            # エラー内容をもう少し詳細に出力
+            # エラー内容をもう少し詳細に出力（delete の 404 は既に削除済みとして冪等に無視）
             error_details = []
             for item in resp_json.get("items", []):
-                action_key = next(iter(item)) # "index" or "update"
-                if item[action_key].get("error"):
-                    error_reason = item[action_key]["error"].get("reason", "Unknown error")
-                    error_details.append(f"ID {item[action_key].get('_id', 'unknown')}: {error_reason}")
-            
-            # エラーが多すぎる場合は最初の5件だけ表示
-            error_msg = "; ".join(error_details[:5])
-            if len(error_details) > 5:
-                error_msg += f" ... and {len(error_details) - 5} more errors."
-            return f"Failed chunk {chunk_index}: {error_msg}"
-        else:
-            count = len(resp_json.get("items", []))
-            return f"Success: chunk {chunk_index} ({count} docs)"
+                action_key = next(iter(item)) # "index", "update", or "delete"
+                action_res = item[action_key]
+                if action_key == "delete" and action_res.get("status") == 404:
+                    continue
+                if action_res.get("error"):
+                    error_reason = action_res["error"].get("reason", "Unknown error")
+                    error_details.append(f"ID {action_res.get('_id', 'unknown')}: {error_reason}")
+            if error_details:
+                # エラーが多すぎる場合は最初の5件だけ表示
+                error_msg = "; ".join(error_details[:5])
+                if len(error_details) > 5:
+                    error_msg += f" ... and {len(error_details) - 5} more errors."
+                return f"Failed chunk {chunk_index}: {error_msg}"
+        count = len(resp_json.get("items", []))
+        return f"Success: chunk {chunk_index} ({count} docs)"
             
     except requests.exceptions.RequestException as e:
         return f"Failed chunk {chunk_index} (RequestException): {e}"
     except Exception as e:
         return f"Failed chunk {chunk_index} (Exception): {e}"
+
+def purge_expired_videos(
+    index_name: str,
+    es_url: str = ELASTICSEARCH_URL,
+    ttl_days: int = VIDEOS_TTL_DAYS,
+    now: datetime | None = None,
+) -> int:
+    """
+    安全網: fetchedAt が ttl_days 日より古い動画ドキュメントを ES から削除する。
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    cutoff_iso = (now_utc - timedelta(days=ttl_days)).isoformat()
+    headers = _get_auth_headers()
+    headers["Content-Type"] = "application/json"
+    response = requests.post(
+        f"{es_url}/{index_name}/_delete_by_query",
+        params={"conflicts": "proceed"},
+        json={"query": {"range": {"fetchedAt": {"lt": cutoff_iso}}}},
+        headers=headers,
+        verify=ELASTICSEARCH_CA,
+        timeout=120,
+    )
+    response.raise_for_status()
+    return int(response.json().get("deleted", 0))
+
 
 def main():
     """
@@ -244,6 +277,12 @@ def main():
 
     if failures:
         raise RuntimeError("Import failed: " + "; ".join(failures))
+    try:
+        expired_deleted = purge_expired_videos(INDEX_NAME, ELASTICSEARCH_URL, ttl_days=VIDEOS_TTL_DAYS)
+        if expired_deleted:
+            print(f"Purged {expired_deleted} expired videos older than {VIDEOS_TTL_DAYS} days.")
+    except requests.exceptions.RequestException as e:
+        print(f"Warning: Failed to purge expired videos: {e}")
     print("\nImport process finished.")
     try:
         count_url = f"{ELASTICSEARCH_URL}/{INDEX_NAME}/_count"
